@@ -322,13 +322,14 @@ function runIntroIfDue() {
 function afterLogin() {
   render();
   window.__introDue = !!window.__justLogin || LS.get('gpm_intro_day') !== today();
-  if (MODE === 'demo') { loadDemo(); runIntroIfDue(); return; }
+  if (MODE === 'demo') { loadDemo(); runIntroIfDue(); setTimeout(() => purgeOld(), 400); return; }
   startSync();
 }
 
 /* ---------- cloud data ---------- */
 const COLS = ['sales', 'exp', 'pur', 'ord'];
 function startSync() {
+  LOADED = {}; PURGED = false;
   UNSUB.forEach((u) => u()); UNSUB = [];
   const { fsMod, db } = FB;
   COLS.forEach((col) => {
@@ -336,6 +337,7 @@ function startSync() {
     UNSUB.push(fsMod.onSnapshot(q, (snap) => {
       S[col] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       render();
+      LOADED[col] = true; if (COLS.every((c) => LOADED[c])) purgeOld();
     }, (e) => { console.warn(col, e.message); toast('डेटा आणण्यात अडचण: ' + e.message); }));
   });
   fsMod.getDoc(fsMod.doc(db, 'users', USER.uid)).then((d) => {
@@ -366,6 +368,39 @@ function loadDemo() {
   try { const o = JSON.parse(LS.get(DEMO) || 'null'); if (o) { S.sales = o.sales || []; S.exp = o.exp || []; S.pur = o.pur || []; S.ord = o.ord || []; if (o.shop) SHOP = o.shop; } } catch (e) {}
 }
 function saveDemo() { LS.set(DEMO, JSON.stringify({ ...S, shop: SHOP })); }
+
+/* ---------- retention (FIFO — शेवटचे N महिने) ---------- */
+const KEEPK = 'gpm_keep';
+function keepMonths() { const v = LS.get(KEEPK); return v == null ? 4 : (+v || 0); }
+function cutoff() {
+  const m = keepMonths(); if (!m) return null;
+  const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - (m - 1));
+  return d.toLocaleDateString('sv').slice(0, 7) + '-01';
+}
+// बाकी (उधारी / देणे) असलेल्या आणि चालू ऑर्डर कधीही पुसल्या जात नाहीत
+function isOpen(col, r) {
+  if (col === 'sales' || col === 'pur') return (+r.amt || 0) > (+r.paid || 0);
+  if (col === 'ord') return r.st === 'चालू';
+  return false;
+}
+function oldRecords() {
+  const c = cutoff(); if (!c) return [];
+  const out = [];
+  ['sales', 'exp', 'pur', 'ord'].forEach((col) => {
+    S[col].forEach((r) => { if (String(r.d || '') < c && !isOpen(col, r)) out.push({ col, id: r.id, d: r.d }); });
+  });
+  return out;
+}
+let PURGED = false, LOADED = {};
+async function purgeOld(force) {
+  if (PURGED && !force) return;
+  const old = oldRecords();
+  PURGED = true;
+  if (!old.length) { if (force) toast('पुसण्यासारखे जुने काही नाही'); return; }
+  for (const o of old) { try { await fsDelete(o.col, o.id); } catch (e) {} }
+  toast(old.length + ' जुन्या नोंदी पुसल्या (फक्त शेवटचे ' + keepMonths() + ' महिने ठेवले जातात)');
+}
+function setKeep(v) { LS.set(KEEPK, String(v)); PURGED = false; render(); setTimeout(() => purgeOld(true), 300); }
 
 /* ---------- computed ---------- */
 const inRange = (d) => RANGE === 'day' ? d === today() : RANGE === 'month' ? String(d).slice(0, 7) === today().slice(0, 7) : String(d).slice(0, 4) === today().slice(0, 4);
@@ -551,6 +586,13 @@ function setView() {
     <div class="actions"><button class="btn" onclick="logout()">लॉगआउट</button><button class="btn ghost" onclick="showPolicy()">गोपनीयता</button></div>
   </div>
   <div class="card pad" style="margin-bottom:12px">
+    <p style="font-size:14px;font-weight:600;margin:0 0 6px">जुना डेटा (FIFO)</p>
+    <p class="tiny">फक्त शेवटचे काही महिने ठेवले जातात; त्यापेक्षा जुन्या नोंदी आपोआप पुसल्या जातात. उधारी / देणे बाकी असलेल्या नोंदी आणि चालू ऑर्डर कधीही पुसल्या जात नाहीत. पुसलेला डेटा परत मिळत नाही, म्हणून आधी बॅकअप घ्या.</p>
+    <div class="seg wide" style="margin-top:10px">${[[3, '३ महिने'], [4, '४ महिने'], [6, '६ महिने'], [12, '१२ महिने'], [0, 'बंद']].map((o) => `<button class="${keepMonths() === o[0] ? 'on' : ''}" onclick="setKeep(${o[0]})">${o[1]}</button>`).join('')}</div>
+    <p class="tiny" style="margin-top:8px">${keepMonths() ? 'सध्या: ' + keepMonths() + ' महिन्यांपेक्षा जुना डेटा पुसला जातो.' : 'सध्या: सर्व जुना डेटा ठेवला जातो.'}${oldRecords().length ? ' <b style="color:var(--bad)">' + oldRecords().length + ' जुन्या नोंदी पुसण्यासाठी तयार आहेत.</b>' : ''}</p>
+    <div class="actions"><button class="btn" onclick="purgeOld(true)">आत्ता जुना डेटा साफ करा</button></div>
+  </div>
+  <div class="card pad" style="margin-bottom:12px">
     <p style="font-size:14px;font-weight:600;margin:0 0 10px">थीम</p>
     <div class="seg wide">${[['auto', 'सिस्टम'], ['light', 'उजळ'], ['dark', 'गडद']].map((t) => `<button class="${theme === t[0] ? 'on' : ''}" onclick="setTheme('${t[0]}')">${t[1]}</button>`).join('')}</div>
   </div>
@@ -589,7 +631,7 @@ function policyView() {
     <div class="card pad" style="margin-bottom:12px"><b>३. WhatsApp संदेश</b><p class="tiny" style="margin-top:6px">"WhatsApp संदेश" दाबल्यावर ग्राहकाचा नंबर व संदेश फक्त WhatsApp ला दिला जातो. त्यानंतर WhatsApp चे स्वतःचे नियम लागू होतात. अॅप स्वतः काहीही पाठवत नाही.</p></div>
     <div class="card pad" style="margin-bottom:12px"><b>४. सुरक्षा</b><p class="tiny" style="margin-top:6px">लॉगिन Google मार्फत होते आणि डेटा सुरक्षित (HTTPS) कनेक्शनने जातो. प्रत्येक Gmail खात्याचा हिशोब वेगळ्या जागी ठेवला जातो. तुमचा Gmail पासवर्ड किंवा OTP कोणालाही सांगू नका आणि फोनला स्क्रीन लॉक ठेवा.</p></div>
     <div class="card pad" style="margin-bottom:12px"><b>५. बॅकअप</b><p class="tiny" style="margin-top:6px">"बॅकअप फाइल" किंवा JSON फाइलमध्ये तुमचा पूर्ण हिशोब असतो — ती फाइल कोणालाही पाठवू नका.</p></div>
-    <div class="card pad" style="margin-bottom:12px"><b>६. तुमचे हक्क</b><p class="tiny" style="margin-top:6px">कधीही "सर्व माहिती पुसा" दाबून सर्व डेटा कायमचा पुसू शकता, किंवा "हिशोब डाउनलोड (JSON)" ने तो घेऊन जाऊ शकता.</p></div>
+    <div class="card pad" style="margin-bottom:12px"><b>६. तुमचे हक्क</b><p class="tiny" style="margin-top:6px">कधीही "सर्व माहिती पुसा" दाबून सर्व डेटा कायमचा पुसू शकता (सेटिंग्जमधील "जुना डेटा (FIFO)" नुसार जुन्या नोंदी आपोआप पुसल्या जातात; बाकी असलेली उधारी पुसली जात नाही), किंवा "हिशोब डाउनलोड (JSON)" ने तो घेऊन जाऊ शकता.</p></div>
     <div class="card pad"><b>७. मर्यादा (प्रामाणिकपणे)</b><p class="tiny" style="margin-top:6px">कोणतेही अॅप 100% हॅक-प्रूफ नसते. Gmail चा पासवर्ड कोणाला कळला, किंवा फोन हरवला व स्क्रीन लॉक नसला, तर हिशोब पाहिला जाऊ शकतो. म्हणून Gmail ला 2-step verification लावा आणि महिन्यातून बॅकअप घ्या.</p></div>
   </div>`;
 }
@@ -783,7 +825,7 @@ async function wipeAll() {
   render(); toast('सर्व माहिती पुसली');
 }
 
-Object.assign(window, { playIntro, closeIntro, googleLogin, logout, showPolicy, backFromPolicy, go, setRange, setEntry, setOrderF, setMo, setQ, setTheme, quickAdd, addSale, addExp, addPur, addOrder, saveForm, openDetail, askDel, paySale, doPaySale, finishOrder, doFinish, editShop, saveShop, exportJson, wipeAll, closeSheet, pickChip });
+Object.assign(window, { setKeep, purgeOld, playIntro, closeIntro, googleLogin, logout, showPolicy, backFromPolicy, go, setRange, setEntry, setOrderF, setMo, setQ, setTheme, quickAdd, addSale, addExp, addPur, addOrder, saveForm, openDetail, askDel, paySale, doPaySale, finishOrder, doFinish, editShop, saveShop, exportJson, wipeAll, closeSheet, pickChip });
 Object.defineProperty(window, 'GPM', { value: { get S() { return S; }, get SHOP() { return SHOP; }, get TAB() { return TAB; } } });
 
 /* ---------- boot ---------- */
